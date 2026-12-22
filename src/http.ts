@@ -19,7 +19,7 @@ import type { PublicKeyCredentialCreationOptionsJSON, PublicKeyCredentialRequest
 
 import { PasskeyError } from "./errors.js";
 import type { IssuedLoginCertificate } from "./login-certificate.js";
-import type { PasskeyServer } from "./server.js";
+import type { PasskeyServer, SessionBinding } from "./server.js";
 import type { PasskeyErrorCode, PasskeySummary, PasskeyUser, StoredCredential } from "./types.js";
 
 /**
@@ -42,10 +42,11 @@ export interface PasskeyHooks<Ctx = unknown> {
   /**
    * Look a user up for the **username-first** login flow.
    *
-   * Return `null` for an unknown address. `loginOptions` then answers 200 with
-   * a well-formed payload and an empty `allowCredentials` — never a 404, which
-   * would be a user-enumeration oracle. Omit the hook entirely if the app only
-   * uses the discoverable flow.
+   * Return `null` for an unknown address, never throw. `loginOptions` answers
+   * every address alike, and only that account's own passkey can finish the
+   * sign-in. Ignore case and surrounding spaces when you look the address up, and
+   * set the server's `decoyKey`. Omit the hook entirely if the app only uses the
+   * discoverable flow.
    */
   resolveUserByEmail?(email: string, ctx: Ctx): Promise<PasskeyUser | null>;
 
@@ -71,6 +72,16 @@ export interface PasskeyHooks<Ctx = unknown> {
    * server was built with `loginCertificates`. Never return credentials.
    */
   certificateClaims?(ctx: Ctx): Record<string, unknown> | Promise<Record<string, unknown>>;
+
+  /**
+   * **Opt-in.** Text that identifies the browser session, such as its session id.
+   * With this hook a ceremony finishes only in the session it started in.
+   *
+   * The visitor needs a session BEFORE signing in, and it must not change between
+   * the two requests; an empty answer throws a `TypeError`. A `ChallengeStore`
+   * with its own columns must keep the record's `session` field.
+   */
+  session?(ctx: Ctx): string | null | Promise<string | null>;
 }
 
 /** What a handler is given: the parsed JSON body, and the framework's request. */
@@ -161,6 +172,9 @@ export function createPasskeyHandlers<Ctx = unknown>(
   server: PasskeyServer,
   hooks: PasskeyHooks<Ctx>,
 ): PasskeyHandlers<Ctx> {
+  const binding = async (ctx: Ctx): Promise<SessionBinding> =>
+    hooks.session ? { session: await hooks.session(ctx) } : {};
+
   return {
     async registerOptions(input) {
       return guard<RegisterOptionsBody | PasskeyErrorBody>(async () => {
@@ -168,7 +182,7 @@ export function createPasskeyHandlers<Ctx = unknown>(
         if (!user) {
           return UNAUTHENTICATED;
         }
-        const { state, publicKey } = await server.startRegistration(user);
+        const { state, publicKey } = await server.startRegistration(user, await binding(input.ctx));
         return { status: 200, body: { state, publicKey } };
       });
     },
@@ -190,6 +204,8 @@ export function createPasskeyHandlers<Ctx = unknown>(
           state,
           response,
           name,
+          userHandle: user.handle,
+          ...(await binding(input.ctx)),
           ...(certificateClaims === undefined ? {} : { certificateClaims }),
         });
         return { status: 201, body: { credential: summary } };
@@ -201,17 +217,14 @@ export function createPasskeyHandlers<Ctx = unknown>(
         const body = asRecord(input.body);
         const email = optionalString(body, "email");
 
-        // An unknown address must be indistinguishable from a known one with no
-        // passkeys: both produce a well-formed payload with an empty
-        // `allowCredentials`. Answering 404 here would turn the login form into
-        // a user-enumeration oracle. (The timing difference of the lookup is
-        // not closed in v1 — the README says so plainly.)
-        const user =
-          email && hooks.resolveUserByEmail ? await hooks.resolveUserByEmail(email, input.ctx) : null;
+        // The email goes to the server whether or not anybody has it, so that an
+        // unknown address is answered, and later refused, like a known one.
+        const byEmail =
+          email && hooks.resolveUserByEmail
+            ? { username: email, userHandle: (await hooks.resolveUserByEmail(email, input.ctx))?.handle ?? null }
+            : {};
 
-        const { state, publicKey } = await server.startAuthentication(
-          user ? { userHandle: user.handle } : {},
-        );
+        const { state, publicKey } = await server.startAuthentication({ ...byEmail, ...(await binding(input.ctx)) });
         return { status: 200, body: { state, publicKey } };
       });
     },
@@ -226,6 +239,7 @@ export function createPasskeyHandlers<Ctx = unknown>(
         const result = await server.finishAuthentication({
           state,
           response,
+          ...(await binding(input.ctx)),
           ...(certificateClaims === undefined ? {} : { certificateClaims }),
         });
         const user = await hooks.onAuthenticated(

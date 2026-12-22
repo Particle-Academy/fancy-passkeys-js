@@ -73,6 +73,10 @@ export function makeStoredCredential(overrides: Partial<StoredCredential> = {}):
   };
 }
 
+/** Client data from the right origin, for responses a fake verifier will not read. */
+const clientDataFrom = (origin: string): string =>
+  toBase64Url(new TextEncoder().encode(JSON.stringify({ origin })));
+
 /**
  * A registration response with only the fields `PasskeyServer` itself reads.
  *
@@ -84,6 +88,7 @@ export function makeStoredCredential(overrides: Partial<StoredCredential> = {}):
 export function registrationResponse(
   id: string,
   transports: string[] = ["internal"],
+  origin = ORIGIN,
 ): RegistrationResponseJSON {
   return {
     id,
@@ -91,8 +96,8 @@ export function registrationResponse(
     type: "public-key",
     clientExtensionResults: {},
     response: {
-      clientDataJSON: "",
-      attestationObject: "",
+      clientDataJSON: clientDataFrom(origin),
+      attestationObject: "AA",
       transports: transports as RegistrationResponseJSON["response"]["transports"],
     },
   };
@@ -102,6 +107,7 @@ export function registrationResponse(
 export function authenticationResponse(
   id: string,
   userHandle?: string,
+  origin = ORIGIN,
 ): AuthenticationResponseJSON {
   return {
     id,
@@ -109,9 +115,9 @@ export function authenticationResponse(
     type: "public-key",
     clientExtensionResults: {},
     response: {
-      clientDataJSON: "",
-      authenticatorData: "",
-      signature: "",
+      clientDataJSON: clientDataFrom(origin),
+      authenticatorData: "AA",
+      signature: "AA",
       ...(userHandle === undefined ? {} : { userHandle }),
     },
   };
@@ -129,10 +135,9 @@ export function authenticationResponse(
  * authenticator, a human fingerprint, and a signature — which is precisely why
  * every failure path around them would otherwise go untested.
  *
- * The counter check is **reimplemented verbatim from v13**, including the
- * message text, because `counterPolicy: 'reject'` depends on the library
- * throwing exactly that. `counter.test.ts` additionally provokes the real
- * library into throwing it, so this copy cannot drift silently.
+ * The counter check is **reimplemented verbatim from v13**, so a test notices if
+ * `PasskeyServer` ever hands the library a real stored counter again: the
+ * library would then refuse before it verified the signature.
  */
 export class FakeVerifier implements Verifier {
   generateRegistrationOptions = generateRegistrationOptions;
@@ -221,18 +226,10 @@ export class FakeVerifier implements Verifier {
 }
 
 /**
- * Build an assertion the **real** `verifyAuthenticationResponse` will accept as
- * far as its signature-counter check.
+ * Build an assertion that parses but was never signed.
  *
- * The library's order of operations is: client data type → challenge → origin →
- * authenticator data → RP ID hash → UP/UV flags → **counter** → signature. So
- * everything up to the counter can be satisfied with a hash of the RP ID and a
- * hand-assembled 37-byte authenticator data blob, and no key material is needed
- * because the signature check comes after.
- *
- * This is not a WebAuthn implementation — it is the smallest possible input
- * that reaches the one upstream behaviour this package's clone detection is
- * built on top of.
+ * Enough for the checks that run before the signature. For a ceremony that must
+ * verify, use `software-authenticator.ts`.
  */
 export function realisticAssertion(options: {
   credentialId: string;
@@ -267,7 +264,6 @@ export function realisticAssertion(options: {
     response: {
       clientDataJSON: toBase64Url(new TextEncoder().encode(clientData)),
       authenticatorData: toBase64Url(authData),
-      // Never reached: the counter check precedes signature verification.
       signature: toBase64Url(new Uint8Array([0, 1, 2, 3])),
     },
   };

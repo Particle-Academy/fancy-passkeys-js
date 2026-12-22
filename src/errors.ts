@@ -75,6 +75,11 @@ const MESSAGES: Record<PasskeyErrorCode, string> = {
  * — and an unauthenticated caller has no business learning any of it. All three
  * are indistinguishable from a bad signature once they cross the wire.
  *
+ * These are redacted wherever they come from. Some other codes say nothing by
+ * themselves but would during sign-in, because only a credential the server
+ * holds gets as far as that check: `finishAuthentication` redacts those with
+ * {@link PasskeyErrorOptions.redact}.
+ *
  * `code` keeps the precise value for logs, events, and metrics; only
  * {@link PasskeyError.toJSON} redacts. A clone detection still fires its event
  * and still flags the credential — the app tells the user through a channel
@@ -99,6 +104,13 @@ export interface PasskeyErrorOptions {
   cause?: unknown;
   /** Overrides the message table. Must not embed anything request-derived. */
   message?: string;
+  /**
+   * Send this failure as `verification_failed` (401), whatever its `code`.
+   *
+   * Set for every sign-in failure decided after the credential was found, since
+   * an unknown credential never gets that far. `code` stays precise for logs.
+   */
+  redact?: boolean;
 }
 
 /**
@@ -114,8 +126,10 @@ export class PasskeyError extends Error {
   /** The wire code. Part of the contract shared with the PHP twin. */
   readonly code: PasskeyErrorCode;
 
-  /** Always 4xx. See {@link HTTP_STATUS}. */
+  /** Always 4xx, and always the status of {@link wireCode}. See {@link HTTP_STATUS}. */
   readonly httpStatus: number;
+
+  readonly #redact: boolean;
 
   constructor(code: PasskeyErrorCode, options: PasskeyErrorOptions = {}) {
     const message = options.message ?? MESSAGES[code];
@@ -124,7 +138,8 @@ export class PasskeyError extends Error {
     // impossible to answer.
     super(message, "cause" in options ? { cause: options.cause } : undefined);
     this.code = code;
-    this.httpStatus = HTTP_STATUS[code];
+    this.#redact = options.redact ?? false;
+    this.httpStatus = HTTP_STATUS[this.wireCode];
   }
 
   /**
@@ -133,6 +148,9 @@ export class PasskeyError extends Error {
    * logs, events, and metrics.
    */
   get wireCode(): PasskeyErrorCode {
+    if (this.#redact) {
+      return "verification_failed";
+    }
     return WIRE_CODE[this.code] ?? this.code;
   }
 
@@ -222,8 +240,8 @@ export class PasskeyError extends Error {
  * - `User verification required, but user could not be verified`
  *
  * `errors.test.ts` asserts these exact strings, so an upstream reword fails CI
- * rather than silently degrading — which matters most for the counter probe,
- * because `finishAuthentication` keys the clone flag off it.
+ * rather than silently degrading. (`finishAuthentication` checks the counter
+ * itself, after the signature, so nothing depends on the counter probe there.)
  */
 const VERIFICATION_ERROR_PROBES: ReadonlyArray<{ needle: string; code: PasskeyErrorCode }> = [
   { needle: "response counter value", code: "counter_regressed" },

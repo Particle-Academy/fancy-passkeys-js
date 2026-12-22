@@ -40,6 +40,7 @@ function setup(
     verifier,
     now: () => NOW,
     randomBytes: sequentialBytes(),
+    decoyKey: "test-only-decoy-key-0123456789-abcdef",
   });
 
   const onAuthenticated = vi.fn(async () => ({ id: 1, email: "ada@example.com" }));
@@ -119,11 +120,9 @@ describe("register", () => {
 });
 
 describe("loginOptions", () => {
-  it("answers 200 with an empty allowCredentials for an unknown email", async () => {
-    // NOT a 404. A 404 here turns the login form into a user-enumeration
-    // oracle: an attacker learns which addresses have accounts by typing them
-    // in. (The timing difference of the lookup itself is not closed in v1 —
-    // the README says so plainly rather than implying a guarantee.)
+  it("answers 200 with a passkey to try for an unknown email", async () => {
+    // NOT a 404, and not an empty list either: both would tell a stranger which
+    // addresses have an account. `hardening.test.ts` compares the three cases.
     const resolveUserByEmail = vi.fn(async () => null);
     const { handlers } = setup({ resolveUserByEmail });
 
@@ -132,7 +131,7 @@ describe("loginOptions", () => {
     expect(result.status).toBe(200);
     expect(result.body).toMatchObject({
       state: expect.any(String),
-      publicKey: { allowCredentials: [], rpId: "example.com" },
+      publicKey: { allowCredentials: [{ type: "public-key" }], rpId: "example.com" },
     });
     expect(resolveUserByEmail).toHaveBeenCalledWith("nobody@example.com", CTX);
   });

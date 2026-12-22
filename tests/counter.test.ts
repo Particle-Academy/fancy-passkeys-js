@@ -12,10 +12,10 @@ import {
   authenticationResponse,
   makeRelyingParty,
   makeStoredCredential,
-  realisticAssertion,
   registrationResponse,
   sequentialBytes,
 } from "./helpers.js";
+import { SoftwareAuthenticator } from "./software-authenticator.js";
 
 const NOW = Date.parse("2026-01-01T00:00:00.000Z");
 const NOW_ISO = "2026-01-01T00:00:00.000Z";
@@ -158,18 +158,15 @@ describe("counterPolicy: log-only", () => {
   });
 });
 
-describe("the real library's counter check", () => {
+describe("the counter check against the real library", () => {
   /**
-   * `counterPolicy: 'reject'` deliberately lets `@simplewebauthn/server` do the
-   * counter check and maps the `Error` it throws. That mapping is a string
-   * match, so this test drives the **real** library — not the fake — far enough
-   * to throw it, using a hand-assembled assertion. If v13 ever rewords the
-   * message, `mapVerificationError` would quietly downgrade a clone detection
-   * to a generic failure and stop flagging; this fails instead.
+   * The rule is ours, and runs once the library has verified the signature. So
+   * this signs for real: an assertion nobody signed must not get this far.
    */
-  it("still throws the message the clone flag depends on", async () => {
+  it("flags and refuses a signed assertion whose counter went backwards", async () => {
+    const device = new SoftwareAuthenticator("counter-credential");
     const credentials = new InMemoryCredentialStore([
-      makeStoredCredential({ id: "cred-1", signCount: 7 }),
+      makeStoredCredential({ id: device.id, publicKey: device.publicKey, signCount: 7 }),
     ]);
     const server = new PasskeyServer({
       relyingParty: makeRelyingParty(),
@@ -185,25 +182,13 @@ describe("the real library's counter check", () => {
     const error = (await server
       .finishAuthentication({
         state: started.state,
-        response: realisticAssertion({
-          credentialId: "cred-1",
-          challenge: started.publicKey.challenge,
-          counter: 3,
-        }),
+        response: device.assert(started.publicKey.challenge, { count: 3 }),
       })
       .catch((err: unknown) => err)) as PasskeyError;
 
     expect(error).toBeInstanceOf(PasskeyError);
     expect(error.code).toBe("counter_regressed");
-    // The exact upstream wording, straight off the real library. This is the
-    // string `mapVerificationError` matches on, and it is preserved on `cause`
-    // (never on `message`, which reaches the client).
-    expect((error.cause as Error).message).toBe(
-      "Response counter value 3 was lower than expected 7",
-    );
-    expect(error.message).not.toContain("counter value");
-
-    await expect(credentials.findById("cred-1")).resolves.toMatchObject({ clonedAt: NOW_ISO });
+    await expect(credentials.findById(device.id)).resolves.toMatchObject({ clonedAt: NOW_ISO });
   });
 });
 

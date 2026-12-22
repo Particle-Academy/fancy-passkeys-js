@@ -72,6 +72,11 @@ export interface ChallengeRecord {
   userHandle: string | null;
   /** Epoch milliseconds after which this record is worthless. */
   expiresAt: number;
+  /**
+   * A digest of the browser session the ceremony started in, only when the host
+   * binds ceremonies to sessions. A store must then return it as it got it.
+   */
+  session?: string;
 }
 
 /**

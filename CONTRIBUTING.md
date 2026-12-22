@@ -69,6 +69,23 @@ passkey providers (iCloud Keychain, Google Password Manager) do not implement
 counters at all and always send 0. A strict `new > stored` rule rejects the
 majority of real passkeys in the world.
 
+The library checks the counter before the signature, so it is always handed a
+stored counter of 0, and `finishAuthentication` applies the rule itself once
+`verified` is true. Never pass it the real one.
+
+### 4. What a stranger can observe
+
+- **Sign-in failures after the credential lookup are redacted**
+  (`PasskeyError` with `redact: true`). A new check either runs before the lookup,
+  on the response alone, or is redacted.
+- **Sign-in by email answers every email alike**: the same shape, the same
+  lookups, the same refusal for another account's passkey. `src/decoys.ts` makes
+  the entries, with the platform's HMAC.
+- **`src/response.ts` checks shapes, never meaning.** A malformed body is a 400.
+
+`hardening.test.ts` holds all of these against the real library, with a software
+authenticator that exists only in `tests/`.
+
 ## Dependencies
 
 - `@simplewebauthn/server` is a **peer, never a dependency**, and is in

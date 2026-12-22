@@ -97,6 +97,7 @@ const { credential, summary } = await server.finishRegistration({
   state,
   response,
   name: "MacBook Touch ID",
+  userHandle: user.passkeyHandle,   // who is signed in NOW; another account is refused
 });
 ```
 
@@ -107,8 +108,8 @@ const { credential, summary } = await server.finishRegistration({
 //    flow: allowCredentials is empty and the browser shows an account picker.
 const { state, publicKey } = await server.startAuthentication();
 
-// Username-first instead? Pass the handle; allowCredentials is filled in.
-// const { state, publicKey } = await server.startAuthentication({ userHandle });
+// Somebody typed an email? Pass it whether or not you know it; see "Sign-in by email".
+// await server.startAuthentication({ username: email, userHandle: user?.passkeyHandle });
 
 // 2. Browser performs the ceremony.
 //    const response = await startAuthentication({ optionsJSON: publicKey });
@@ -211,6 +212,8 @@ twin.
 | **Challenge size** | 32 CSPRNG bytes | Never a timestamp, counter, or hash of user data. |
 | **Challenge TTL** | 300 s (`challengeTtlSeconds`) | Longer than the 60 s browser timeout so a slow-but-legitimate ceremony is not punished; short enough that a leaked options blob is worthless before it is useful. |
 | **Challenge single use** | Always, consumed by `pull` **before** verification | A replayed response fails at "no such challenge" regardless of its signature. |
+| **Whose registration it is** | The account signed in at the end must be the one that started | Otherwise a passkey is stored on somebody else's account. `./http` checks it; if you call `finishRegistration` yourself, pass `userHandle`. |
+| **Cross-origin frames** | Refused (`origin_not_allowed`) | Browsers only report one when your page runs in an iframe on another origin. To allow that, list the embedding sites; see "Running inside an iframe". |
 | **Challenge storage key** | Opaque 32-byte `state` handle | Keying by the challenge lets an observer probe for it. |
 | **Ceremony binding** | `type` stored with the record | A registration challenge cannot be redeemed at the login endpoint (`challenge_type_mismatch`). |
 | **Origins** | Exact-match allow-list, `https://` only (except `localhost` and `*.localhost`; IP-address hosts never) | No wildcards, no regex, no "ends with". The request's own `Origin` header is never used to derive the expected value — that is checking an attacker's claim against itself. |
@@ -235,6 +238,8 @@ the same private key will eventually produce a counter that goes backwards.
   report 0. A strict `new > stored` rule would reject the majority of real
   passkeys in the world.
 - **Otherwise the new counter must be strictly greater.**
+- **It is looked at only after the signature has verified**, so a count nobody
+  signed changes nothing.
 - **On regression, `counterPolicy` decides:**
   - `reject` (**default**) — the login fails with `counter_regressed` **and the
     credential is stamped with `clonedAt`**. Both halves matter: fail the login
@@ -287,19 +292,67 @@ compare. Matching messages alone would not have been enough: `code` is the field
 a client branches on, and a distinct code is just as good an oracle as a
 distinct message.
 
+During sign-in the rule is wider: **every failure found after the credential was
+looked up is sent as `verification_failed`**, including `rp_id_mismatch` and
+`user_verification_required`, because an unknown credential never gets that far.
+
 `PasskeyError.code` keeps the **precise** value, so your logs and metrics still
 see the real answer, and `credentials.flagCloned()` still runs. `wireCode`
 tells you what will actually be sent. Only `toJSON()` redacts. Tell the user
 about a suspected clone through a channel that has actually identified them; a
 login error is readable by a stranger.
 
-### What is *not* closed
+### Sign-in by email
 
-**User-enumeration timing.** `POST /login/options` for an unknown email returns
-200 with a well-formed payload and an empty `allowCredentials`, never a 404. But
-a real lookup still happens, and the timing difference has not been measured or
-closed in v1. This is stated plainly rather than implied away. The discoverable
-flow — the default — takes no username at all and so has nothing to enumerate.
+The discoverable flow, the default, takes no username, so there is nothing to
+enumerate. Prefer it. When you do ask for an email:
+
+- **Every email gets the same kind of answer.** An unknown email, and an account
+  without passkeys, get made-up entries in `allowCredentials` that stay the same
+  for that email.
+- **Only that account can finish.** A sign-in started for one email never signs
+  in as somebody else, whether or not the email has an account.
+- **Set `decoyKey`** on `PasskeyServer`: at least 32 bytes of secret random text,
+  the same in every process, kept across deploys.
+
+  ```ts
+  new PasskeyServer({ ...options, decoyKey: process.env.PASSKEYS_DECOY_KEY });
+  ```
+
+  Without it each process makes its own key, so the made-up entries change on a
+  restart and real ones do not. A warning is emitted when that happens.
+- **Ignore case and surrounding spaces in `resolveUserByEmail`**, as the made-up
+  entries do.
+- Calling the server yourself? Pass the email as `username`, known or not:
+  `startAuthentication({ username: email, userHandle: user?.handle })`.
+
+**What is not closed.** The package does the same work for every email, but the
+time your own `resolveUserByEmail` takes is yours, and a database can answer a
+hit and a miss at slightly different speeds. Rate-limit the endpoint.
+
+### Running inside an iframe
+
+A ceremony in a cross-origin iframe is refused unless you list the sites that may
+embed you. A page on another subdomain counts as another origin.
+
+```ts
+new RelyingParty({ id, name, origins, topOrigins: ["https://partner.example"] });
+```
+
+Some browsers do not say which site framed the page; with a list set, those are
+accepted. Send a `Content-Security-Policy: frame-ancestors` header as well.
+
+### Binding a ceremony to the browser session (optional)
+
+Add a `session` hook to `createPasskeyHandlers` (or pass `session` to the four
+server methods) and a ceremony finishes only in the browser session it started
+in. Anything else is `challenge_not_found`. Off by default, because it needs two
+things from your app: a visitor has a session before signing in, and your
+`ChallengeStore` returns the record's `session` field.
+
+```ts
+createPasskeyHandlers(server, { ...hooks, session: (ctx) => ctx.session.id });
+```
 
 ---
 

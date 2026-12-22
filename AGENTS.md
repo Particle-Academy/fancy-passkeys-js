@@ -34,9 +34,12 @@ As a server-side package it is found with `search-backend-packages` (stack
   `new RelyingParty({ id, name, origins })`.
 - **Registration** (on an already signed-in user):
   `startRegistration({ handle, name, displayName })` returns `{ state, publicKey }`;
-  `finishRegistration({ state, response, name })`.
+  `finishRegistration({ state, response, name, userHandle })`, where `userHandle`
+  is the account signed in now. Always pass it.
 - **Sign-in:** `startAuthentication()` (discoverable, no username) or
-  `startAuthentication({ userHandle })`; `finishAuthentication({ state, response })`
+  `startAuthentication({ username, userHandle })` for a typed email (pass
+  `username` known or not, `userHandle` only when known);
+  `finishAuthentication({ state, response })`
   returns `{ userHandle, credential, summary }`. Sessions are yours.
 - **Manage:** `listPasskeys(handle)` returns `PasskeySummary[]`.
 - **Stores you implement:** `ChallengeStore` (`put`, `pull`) and
@@ -73,8 +76,17 @@ As a server-side package it is found with `search-backend-packages` (stack
   fails the login and stamps `clonedAt`.
 - **Three codes are redacted on the wire** (`unknown_credential`,
   `user_handle_mismatch`, `counter_regressed` all send `verification_failed`).
-  Branch on `wireCode` for what the client sees; log `code`.
-- **`resolveUserByEmail` returns `null` for an unknown email; never throw.**
+  During sign-in so does every failure found after the credential lookup. Branch
+  on `wireCode` for what the client sees; log `code`.
+- **`resolveUserByEmail` returns `null` for an unknown email; never throw.** Look
+  the email up without regard to case or surrounding spaces.
+- **Using `resolveUserByEmail`? Set `decoyKey`** on `PasskeyServer` (32+ secret
+  random bytes, the same in every process). A non-empty `allowCredentials` does
+  not mean the account exists.
+- **Your page runs in a cross-origin iframe?** List the embedding sites in
+  `RelyingParty({ topOrigins })`, or every ceremony is `origin_not_allowed`.
+- **Optional session binding:** the `session` hook. Your `ChallengeStore` must
+  then return the record's `session` field.
 - Sessions, CSRF and rate limiting are the host's. Attestation trust, passkey-only
   signup and account recovery are out of scope.
 - **Desktop apps:** one user handle minted on first run, one credential per

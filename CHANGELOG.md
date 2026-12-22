@@ -13,9 +13,55 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+Update if you use this package. Most apps only need to set `decoyKey`, and only
+when they sign in by email.
+
+- **BREAKING: sign-in by email no longer reveals whether an email has an account
+  or passkeys.** `login/options` now offers passkeys of the same shape for every
+  email, and a sign-in started for one email can only be finished by that
+  account. **What to do:** set `decoyKey` on `PasskeyServer` to at least 32
+  secret random bytes, the same in every process; without it the package works
+  but warns. If your UI read an empty `allowCredentials` as "no account", or let
+  people sign in to another account after typing an unknown email, use the flow
+  without an email for that. If you call `startAuthentication` yourself, pass the
+  typed email as `username`. Nothing changes when no email is sent.
+- **BREAKING: a sign-in failure answers `verification_failed` (401) whenever the
+  credential was found.** This now includes `rp_id_mismatch` and
+  `user_verification_required`. **What to do:** nothing, unless a client reads
+  those two codes from the `login` endpoint. `PasskeyError.code` still has the
+  precise code for your logs, and registration answers as before.
+- **BREAKING: a ceremony inside a cross-origin iframe is refused** with
+  `origin_not_allowed`. **What to do:** nothing, unless your sign-in page is
+  embedded on another origin (another subdomain counts). Then list the embedding
+  sites in `RelyingParty`'s new `topOrigins`.
+- **A registration is finished only by the account that started it.** The `./http`
+  handlers check it. **What to do:** if you call `finishRegistration` yourself,
+  pass the signed-in account's `userHandle`.
+- **The signature counter is acted on only after the signature has verified.**
+  Nothing to do. If a credential has a `clonedAt` you cannot explain, it may have
+  been set by a sign-in that failed, so check it before revoking the passkey.
+- **A registration whose attested credential id differs from the one in the
+  response is refused.** Browsers never send one. Nothing to do.
+
 - Patch the cross-spawn development dependency tree for GHSA-ghv9-86vm-4v8m on Windows; the published package is unchanged.
 
 - Patch the Vite development dependency tree for GHSA-p4f5-76q4-ffq7; dev-server only; the published package is unchanged.
+
+### Added
+
+- `RelyingParty({ topOrigins })`: the sites that may embed your sign-in page.
+- `PasskeyServer({ decoyKey })` and `startAuthentication({ username })`.
+- **Optional binding of a ceremony to the browser session**: a `session` hook for
+  `createPasskeyHandlers`, or `session` on the four server methods. Off by
+  default. A `ChallengeStore` with its own columns must keep the record's new
+  optional `session` field when you turn it on.
+
+### Fixed
+
+- A malformed `login` or `register` body answers `invalid_response` (400) instead
+  of throwing. Client data that is not JSON was a 401 and is now a 400 too. If
+  your own tests feed the server empty response fields through a fake `verifier`,
+  give them base64url text.
 
 ### Changed
 

@@ -44,6 +44,16 @@ export interface RelyingPartyOptions {
    * allow-list, never a way around it.
    */
   origins: readonly string[] | OriginResolver;
+  /**
+   * The sites that may show your passkey ceremony inside a cross-origin iframe,
+   * as exact `https` origins. Default: none, and a framed ceremony is refused.
+   *
+   * Only needed when your page runs in an `<iframe allow="publickey-credentials-get">`
+   * on a page of another origin; another subdomain of your own site counts. Some
+   * browsers do not report which site framed them, and with a list set those are
+   * accepted, so also send a `Content-Security-Policy: frame-ancestors` header.
+   */
+  topOrigins?: readonly string[];
 }
 
 /**
@@ -105,6 +115,8 @@ function isIpLiteral(host: string): boolean {
 export class RelyingParty {
   readonly id: string;
   readonly name: string;
+  /** The sites that may frame a ceremony. Empty: none. */
+  readonly topOrigins: readonly string[];
   #origins: readonly string[] | OriginResolver;
 
   constructor(options: RelyingPartyOptions) {
@@ -132,6 +144,7 @@ export class RelyingParty {
 
     this.id = id;
     this.name = name;
+    this.topOrigins = validateTopOrigins(options.topOrigins ?? []);
     this.#origins = typeof options.origins === "function"
       ? options.origins
       : validateOrigins(id, options.origins);
@@ -199,6 +212,17 @@ export class RelyingParty {
     }
     return [...validateOrigins(this.id, await source())];
   }
+}
+
+function validateTopOrigins(origins: readonly string[]): readonly string[] {
+  for (const origin of origins) {
+    if (!URL.canParse(origin) || new URL(origin).origin !== origin || !origin.startsWith("https://")) {
+      throw new TypeError(
+        `RelyingParty top origin "${origin}" must be exactly an https origin with no path or trailing slash, e.g. "https://partner.example".`,
+      );
+    }
+  }
+  return Object.freeze([...origins]);
 }
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {

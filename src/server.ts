@@ -12,6 +12,7 @@ import type {
   WebAuthnCredential,
 } from "@simplewebauthn/server";
 
+import { Decoys } from "./decoys.js";
 import { assertBase64Url, copyBytes, fromBase64Url, toBase64Url } from "./encoding.js";
 import { PasskeyError, mapVerificationError } from "./errors.js";
 import {
@@ -21,6 +22,7 @@ import {
 } from "./login-certificate.js";
 import { resolvePasskeyPolicy, type PasskeyPolicy } from "./policy.js";
 import type { RelyingParty } from "./relying-party.js";
+import { readResponse, type ClientData } from "./response.js";
 import type { ChallengeStore, CredentialStore } from "./stores.js";
 import type { CeremonyType, PasskeySummary, PasskeyUser, StoredCredential } from "./types.js";
 
@@ -106,6 +108,24 @@ export interface PasskeyServerOptions {
    * `{}` turns them on for both ceremonies with no hook.
    */
   loginCertificates?: LoginCertificateOptions | false;
+  /**
+   * At least 32 bytes of secret random text, the same in every process. Needed
+   * for sign-in by email: it keeps the answer for an email without passkeys
+   * stable, so it looks like any other. Without it a new key is made per process
+   * and a warning is emitted the first time an email is used.
+   */
+  decoyKey?: string | Uint8Array;
+}
+
+/** What every ceremony call may add: opt-in binding to the browser session. */
+export interface SessionBinding {
+  /**
+   * Text that identifies the caller's browser session (a session id). Give it
+   * when starting AND finishing, or neither: a ceremony then finishes only in
+   * the session it started in. Only a digest of it is stored. Your
+   * `ChallengeStore` must return the record's `session` field.
+   */
+  session?: string | null;
 }
 
 /** `startRegistration` result: hand `publicKey` to the browser, keep `state`. */
@@ -122,13 +142,19 @@ export interface StartRegistrationResult {
 }
 
 /** `finishRegistration` input. */
-export interface FinishRegistrationInput {
+export interface FinishRegistrationInput extends SessionBinding {
   /** The `state` from {@link StartRegistrationResult}. */
   state: string;
   /** Whatever the browser returned, unmodified. */
   response: RegistrationResponseJSON;
   /** Optional user-chosen label ("MacBook Touch ID"). */
   name?: string | null;
+  /**
+   * The handle of the account signed in NOW. Always give it: a registration
+   * started by another account is then refused (`user_handle_mismatch`) and
+   * nothing is stored. `./http` does.
+   */
+  userHandle?: string;
   /**
    * Claims for the login certificate, when certificates are on (device, IP,
    * request id…). Ignored when they are off. Never put credentials here.
@@ -147,12 +173,18 @@ export interface FinishRegistrationResult {
 }
 
 /** `startAuthentication` input. Omit everything for the discoverable flow. */
-export interface StartAuthenticationOptions {
+export interface StartAuthenticationOptions extends SessionBinding {
   /**
    * The user handle for a username-first flow, or absent for the discoverable
    * (usernameless) flow, which is the one this package optimises for.
    */
   userHandle?: string | null;
+  /**
+   * The email or username an anonymous caller typed. Give it whether or not you
+   * know the name, with `userHandle` only when you do: every name then gets the
+   * same kind of answer, and nobody but that account can finish the sign-in.
+   */
+  username?: string | null;
 }
 
 /** `startAuthentication` result. */
@@ -164,7 +196,7 @@ export interface StartAuthenticationResult {
 }
 
 /** `finishAuthentication` input. */
-export interface FinishAuthenticationInput {
+export interface FinishAuthenticationInput extends SessionBinding {
   /** The `state` from {@link StartAuthenticationResult}. */
   state: string;
   /** Whatever the browser returned, unmodified. */
@@ -231,24 +263,36 @@ function counterRegressed(stored: number, next: number): boolean {
 }
 
 /**
- * Refuse a response whose client data names an origin outside the allow-list,
- * as `origin_not_allowed`, before anything credential-specific happens.
+ * Refuse a response whose client data names an origin outside the allow-list, or
+ * a cross-origin frame the host did not allow, as `origin_not_allowed`, before
+ * anything credential-specific happens.
  *
- * The rule is the library's own for an array `expectedOrigin`: exact string
- * membership. This reads one JSON field and verifies nothing; the library
- * still runs every check, this one included. Client data that does not decode
- * is left alone, so the library reports it exactly as before.
+ * The origin rule is the library's own for an array `expectedOrigin`: exact
+ * string membership. This reads JSON fields and verifies nothing; the library
+ * still runs every check. The frame rule is ours: the library does not apply it
+ * to registrations, nor to a frame that does not name its top origin.
  */
-function refuseForeignOrigin(clientDataJSON: string, allowed: readonly string[]): void {
-  let origin: unknown;
-  try {
-    origin = (JSON.parse(new TextDecoder().decode(fromBase64Url(clientDataJSON))) as { origin?: unknown }).origin;
-  } catch {
-    return;
-  }
-  if (typeof origin === "string" && !allowed.includes(origin)) {
+function refuseForeignOrigin(client: ClientData, allowed: readonly string[], topOrigins: readonly string[]): void {
+  if (!allowed.includes(client.origin)) {
     throw PasskeyError.originNotAllowed();
   }
+  const { crossOrigin = false, topOrigin } = client;
+  if (crossOrigin === false && topOrigin === undefined) {
+    return;
+  }
+  const named = topOrigin === undefined || topOrigins.includes(topOrigin as string);
+  if (crossOrigin !== true || topOrigins.length === 0 || !named) {
+    throw PasskeyError.originNotAllowed();
+  }
+}
+
+/** What a challenge record keeps of the session: enough to compare, nothing to steal. */
+async function sessionDigest(session: string): Promise<string> {
+  if (typeof session !== "string" || session.length === 0) {
+    throw new TypeError("`session` must be non-empty text that identifies the caller's browser session.");
+  }
+  const bytes = new TextEncoder().encode(`fancy-passkeys session\0${session}`);
+  return toBase64Url(new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes)));
 }
 
 /**
@@ -279,6 +323,7 @@ export class PasskeyServer {
   readonly #randomBytes: (size: number) => Uint8Array;
   readonly #verifier: Verifier;
   readonly #certificates: LoginCertificateOptions | null;
+  readonly #decoys: Decoys;
 
   constructor(options: PasskeyServerOptions) {
     this.#relyingParty = options.relyingParty;
@@ -289,6 +334,7 @@ export class PasskeyServer {
     this.#randomBytes = options.randomBytes ?? defaultRandomBytes;
     this.#verifier = options.verifier ?? defaultVerifier;
     this.#certificates = options.loginCertificates ? options.loginCertificates : null;
+    this.#decoys = new Decoys(options.decoyKey);
   }
 
   /** The resolved policy this server runs under. */
@@ -308,7 +354,7 @@ export class PasskeyServer {
    * so the authenticator itself refuses a duplicate before the second network
    * round-trip ever happens.
    */
-  async startRegistration(user: PasskeyUser): Promise<StartRegistrationResult> {
+  async startRegistration(user: PasskeyUser, binding: SessionBinding = {}): Promise<StartRegistrationResult> {
     assertBase64Url(user.handle, "PasskeyUser.handle");
 
     const existing = await this.#credentials.findByUserHandle(user.handle);
@@ -347,6 +393,7 @@ export class PasskeyServer {
       type: "registration",
       userHandle: user.handle,
       expiresAt: this.#expiry(),
+      ...(await this.#binding(binding)),
     });
 
     return { state, publicKey };
@@ -360,13 +407,21 @@ export class PasskeyServer {
    * succeed on every retry and nothing anywhere would report it.
    */
   async finishRegistration(input: FinishRegistrationInput): Promise<FinishRegistrationResult> {
-    const record = await this.#pullChallenge(input.state, "registration");
+    const record = await this.#pullChallenge(input.state, "registration", input);
 
     if (!record.userHandle) {
       // A registration record always carries the enrolling user. Reaching here
       // means the store returned something we did not write.
       throw PasskeyError.invalidResponse();
     }
+
+    // The account signed in now must be the one that started, or its passkey
+    // would be stored on somebody else's account.
+    if (input.userHandle !== undefined && input.userHandle !== record.userHandle) {
+      throw PasskeyError.userHandleMismatch();
+    }
+
+    const client = readResponse(input.response, ["clientDataJSON", "attestationObject"]);
 
     // Across ALL users, not just this one. A credential id already registered
     // to another account is an attack or a bug; silently re-pointing it at the
@@ -380,6 +435,7 @@ export class PasskeyServer {
     // try/catch on purpose: a refused origin list is a configuration error (a
     // TypeError, the app's 500), not a failed login to report to the client.
     const expectedOrigin = await this.#relyingParty.resolveOrigins();
+    refuseForeignOrigin(client, expectedOrigin, this.#relyingParty.topOrigins);
 
     let verification: Awaited<ReturnType<typeof verifyRegistrationResponse>>;
     try {
@@ -408,6 +464,10 @@ export class PasskeyServer {
     }
 
     const info = verification.registrationInfo;
+    // The id the clash check above looked up must be the id that was attested.
+    if (info.credential.id !== input.response.id) {
+      throw PasskeyError.verificationFailed();
+    }
     const credential: StoredCredential = {
       id: info.credential.id,
       publicKey: toBase64Url(info.credential.publicKey),
@@ -445,9 +505,13 @@ export class PasskeyServer {
    *
    * With no `userHandle` this is the discoverable flow: `allowCredentials` is
    * empty, the browser shows an account picker, and the assertion comes back
-   * carrying the user handle. A `userHandle` for an account with no passkeys
-   * also yields an empty `allowCredentials`, which is what keeps the
-   * username-first endpoint from being a user-enumeration oracle.
+   * carrying the user handle.
+   *
+   * With a `username` the answer must not say whether that account exists. An
+   * unknown name, and an account without passkeys, get made-up entries that stay
+   * the same for that name, and the ceremony is bound to a handle nobody has, so
+   * it fails as it would for somebody else's account. The same lookup and the
+   * same hashing are done for every name.
    */
   async startAuthentication(
     options: StartAuthenticationOptions = {},
@@ -457,11 +521,20 @@ export class PasskeyServer {
       assertBase64Url(userHandle, "userHandle");
     }
 
-    const known = userHandle ? await this.#credentials.findByUserHandle(userHandle) : [];
+    const decoys = options.username ? await this.#decoys.for(options.username) : null;
+    let known: StoredCredential[] = [];
+    if (userHandle !== null) {
+      known = await this.#credentials.findByUserHandle(userHandle);
+    } else if (decoys) {
+      // Only for the time it takes: nobody has this handle, and a store that
+      // refuses its format must not turn an unknown name into a 500.
+      await this.#credentials.findByUserHandle(decoys.handle).catch(() => []);
+    }
+    const allowed = known.length > 0 || !decoys ? known : decoys.descriptors;
 
     const publicKey = await this.#verifier.generateAuthenticationOptions({
       rpID: this.#relyingParty.id,
-      allowCredentials: known.map((credential) => ({
+      allowCredentials: allowed.map((credential) => ({
         id: credential.id,
         transports: credential.transports as Transports,
       })),
@@ -474,8 +547,9 @@ export class PasskeyServer {
     await this.#challenges.put(state, {
       challenge: publicKey.challenge,
       type: "authentication",
-      userHandle,
+      userHandle: userHandle ?? decoys?.handle ?? null,
       expiresAt: this.#expiry(),
+      ...(await this.#binding(options)),
     });
 
     return { state, publicKey };
@@ -490,7 +564,8 @@ export class PasskeyServer {
   async finishAuthentication(
     input: FinishAuthenticationInput,
   ): Promise<FinishAuthenticationResult> {
-    const record = await this.#pullChallenge(input.state, "authentication");
+    const record = await this.#pullChallenge(input.state, "authentication", input);
+    const client = readResponse(input.response, ["clientDataJSON", "authenticatorData", "signature"]);
 
     // Resolved and validated per verification; see finishRegistration.
     const expectedOrigin = await this.#relyingParty.resolveOrigins();
@@ -501,7 +576,7 @@ export class PasskeyServer {
     // answers `origin_not_allowed` for a stored credential and
     // `verification_failed` for any other, which is a credential-existence
     // oracle. Here the answer depends on the origin alone.
-    refuseForeignOrigin(input.response.response.clientDataJSON, expectedOrigin);
+    refuseForeignOrigin(client, expectedOrigin, this.#relyingParty.topOrigins);
 
     const credential = await this.#credentials.findById(input.response.id);
     if (!credential) {
@@ -525,21 +600,16 @@ export class PasskeyServer {
     }
 
     const nowIso = this.#nowIso();
-    const enforceCounterInLibrary = this.#policy.counterPolicy === "reject";
+    const { topOrigins } = this.#relyingParty;
 
     /*
-     * Counter policy, and why it is split in two.
+     * The counter is ours to check, AFTER the signature.
      *
-     * The library performs its own counter check and **throws** on regression,
-     * which is unrecoverable: there is no way to say "you were right, but
-     * continue anyway" and no way to re-run the verification once it has
-     * thrown. So:
-     *
-     * - `reject` (default) — let the library throw, map it, flag the clone, and
-     *   rethrow. The library stays the authority.
-     * - `log-only` / `ignore` — hand the library a counter of `0`, which makes
-     *   its check `(next > 0 || 0 > 0) && next <= 0` — unsatisfiable — and then
-     *   apply the identical rule ourselves against the real stored value.
+     * The library checks it too, but before it verifies the signature, and a
+     * count nobody signed must not flag a credential. So the library is handed a
+     * stored counter of `0`, which makes its check
+     * `(next > 0 || 0 > 0) && next <= 0` — unsatisfiable — and the identical
+     * rule runs below against the real stored value, once `verified` is true.
      *
      * The zeroing is confined to the argument; nothing persisted is touched.
      */
@@ -554,19 +624,17 @@ export class PasskeyServer {
         credential: {
           id: credential.id,
           publicKey: fromBase64Url(credential.publicKey),
-          counter: enforceCounterInLibrary ? credential.signCount : 0,
+          counter: 0,
           transports: credential.transports as Transports,
         },
+        // v14 refuses a named top origin unless told which are expected; v13
+        // has no such option and ignores it.
+        ...(topOrigins.length > 0 ? { expectedTopOrigin: [...topOrigins] } : {}),
       });
     } catch (err) {
-      const mapped = mapVerificationError(err);
-      if (mapped.code === "counter_regressed") {
-        // Flag BEFORE rethrowing. The counter is a one-shot detector: fail the
-        // login without recording it and the real device's next attempt
-        // succeeds, leaving no trace that anything was ever wrong.
-        await this.#credentials.flagCloned(credential.id, nowIso);
-      }
-      throw mapped;
+      // Redacted, because only a credential we hold gets this far.
+      const { code, cause } = mapVerificationError(err);
+      throw new PasskeyError(code, { cause, redact: true });
     }
 
     if (!verification.verified) {
@@ -576,13 +644,17 @@ export class PasskeyServer {
     const { newCounter } = verification.authenticationInfo;
 
     let clonedAt = credential.clonedAt;
-    if (!enforceCounterInLibrary && counterRegressed(credential.signCount, newCounter)) {
-      if (this.#policy.counterPolicy === "log-only") {
-        clonedAt = nowIso;
-        await this.#credentials.flagCloned(credential.id, clonedAt);
+    // `ignore` records nothing. That is what "this disables clone detection"
+    // means, and why the option says so in those words.
+    if (this.#policy.counterPolicy !== "ignore" && counterRegressed(credential.signCount, newCounter)) {
+      // Flag BEFORE refusing. The counter is a one-shot detector: fail the login
+      // without recording it and the real device's next attempt succeeds,
+      // leaving no trace that anything was ever wrong.
+      clonedAt = nowIso;
+      await this.#credentials.flagCloned(credential.id, clonedAt);
+      if (this.#policy.counterPolicy === "reject") {
+        throw PasskeyError.counterRegressed();
       }
-      // `ignore` records nothing. That is what "this disables clone detection"
-      // means, and why the option says so in those words.
     }
 
     // ALWAYS, including when `newCounter` is 0. Skipping the zero case is the
@@ -661,6 +733,7 @@ export class PasskeyServer {
   async #pullChallenge(
     state: string,
     expected: "registration" | "authentication",
+    binding: SessionBinding,
   ): Promise<{ challenge: string; userHandle: string | null }> {
     if (typeof state !== "string" || state.length === 0) {
       throw PasskeyError.invalidResponse();
@@ -668,6 +741,11 @@ export class PasskeyServer {
 
     const record = await this.#challenges.pull(state);
     if (!record) {
+      throw PasskeyError.challengeNotFound();
+    }
+    // To another session this ceremony does not exist. A record that lost its
+    // binding, or a caller that stopped sending one, is refused too.
+    if ((record.session ?? undefined) !== (await this.#binding(binding)).session) {
       throw PasskeyError.challengeNotFound();
     }
     // Re-checked here even though a good store prunes expired records itself:
@@ -683,6 +761,11 @@ export class PasskeyServer {
     }
 
     return { challenge: record.challenge, userHandle: record.userHandle };
+  }
+
+  /** The record's `session` field, or nothing when the host does not bind. */
+  async #binding({ session }: SessionBinding): Promise<{ session?: string }> {
+    return session === undefined ? {} : { session: await sessionDigest(session as string) };
   }
 
   #challenge(): Uint8Array<ArrayBuffer> {

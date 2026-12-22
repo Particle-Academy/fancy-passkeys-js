@@ -61,6 +61,7 @@ export {
   type FinishRegistrationResult,
   type LoginCertificateOptions,
   type PasskeyServerOptions,
+  type SessionBinding,
   type StartAuthenticationOptions,
   type StartAuthenticationResult,
   type StartRegistrationResult,

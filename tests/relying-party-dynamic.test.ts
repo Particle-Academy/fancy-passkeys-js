@@ -205,20 +205,20 @@ describe("PasskeyServer with an origin resolver", () => {
     await credentials.save(makeStoredCredential({ id: "Y3JlZC1vbmU" }));
 
     const first = await server.startAuthentication();
-    await server.finishAuthentication({ state: first.state, response: authenticationResponse("Y3JlZC1vbmU") });
+    await server.finishAuthentication({ state: first.state, response: authenticationResponse("Y3JlZC1vbmU", undefined, "http://localhost:5000") });
     expect(verifier.lastAuthenticationOpts?.expectedOrigin).toEqual(["http://localhost:5000"]);
 
     port = 5001;
     verifier.newCounter = 2;
     const second = await server.startAuthentication();
-    await server.finishAuthentication({ state: second.state, response: authenticationResponse("Y3JlZC1vbmU") });
+    await server.finishAuthentication({ state: second.state, response: authenticationResponse("Y3JlZC1vbmU", undefined, "http://localhost:5001") });
     expect(verifier.lastAuthenticationOpts?.expectedOrigin).toEqual(["http://localhost:5001"]);
   });
 
   it("resolves for registration too", async () => {
     const { server, verifier } = setup(() => Promise.resolve(["http://localhost:5173"]));
     const { state } = await server.startRegistration(ada());
-    await server.finishRegistration({ state, response: registrationResponse("bmV3LWNyZWQ") });
+    await server.finishRegistration({ state, response: registrationResponse("bmV3LWNyZWQ", [], "http://localhost:5173") });
     expect(verifier.lastRegistrationOpts?.expectedOrigin).toEqual(["http://localhost:5173"]);
   });
 
