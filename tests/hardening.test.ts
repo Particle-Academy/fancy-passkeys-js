@@ -17,8 +17,6 @@ import { SoftwareAuthenticator, type ResponseOptions } from "./software-authenti
  * No fake verifier: each of these is about what a caller can observe.
  */
 
-const DECOY_KEY = "test-only-decoy-key-0123456789-abcdef";
-
 interface Ctx {
   user: PasskeyUser | null;
   session?: string;
@@ -39,7 +37,6 @@ function setup(
     challenges: new InMemoryChallengeStore(),
     credentials,
     policy,
-    decoyKey: DECOY_KEY,
     ...options,
   });
   const people: Record<string, PasskeyUser> = { "ada@example.com": ada(), "grace@example.com": grace() };
@@ -149,90 +146,119 @@ describe("a failed sign-in answers the same for a known and an unknown credentia
 });
 
 describe("sign-in by email does not tell who has an account", () => {
-  const PEOPLE = ["ada@example.com", "grace@example.com", "nobody@example.com"];
+  /** Every account kind a stranger might try to tell apart, by email. */
+  const ACCOUNTS: Record<string, Array<{ bytes: number; transports: string[] }>> = {
+    "none@example.com": [],
+    "one-small@example.com": [{ bytes: 16, transports: ["internal"] }],
+    "one-key@example.com": [{ bytes: 64, transports: ["usb"] }],
+    "many@example.com": [
+      { bytes: 20, transports: ["hybrid", "internal"] },
+      { bytes: 32, transports: [] },
+      { bytes: 64, transports: ["usb", "nfc"] },
+      { bytes: 255, transports: ["ble"] },
+    ],
+  };
+  const EMAILS = [...Object.keys(ACCOUNTS), "nobody@example.com"];
+  const handleOf = (email: string) => toBase64Url(new TextEncoder().encode(`handle of ${email}`));
 
-  it("offers passkeys of one shape for every email", async () => {
-    const s = setup();
-
-    for (const email of PEOPLE) {
-      const { publicKey } = await loginOptions(s, email);
-      expect(publicKey.allowCredentials.length, email).toBeGreaterThan(0);
-      for (const entry of publicKey.allowCredentials) {
-        expect(Object.keys(entry), email).toEqual(["id", "transports", "type"]);
-        expect(entry, email).toMatchObject({ id: expect.stringMatching(/^[A-Za-z0-9_-]{20,}$/), type: "public-key" });
+  async function crowd(options: Partial<PasskeyServerOptions> = {}) {
+    const s = setup(options, {
+      resolveUserByEmail: async (email) =>
+        email in ACCOUNTS ? { handle: handleOf(email), name: email, displayName: email } : null,
+    });
+    const devices: Record<string, SoftwareAuthenticator[]> = {};
+    for (const [email, keys] of Object.entries(ACCOUNTS)) {
+      devices[email] = keys.map(({ bytes }, index) => new SoftwareAuthenticator(`${index}${email}`.padEnd(bytes, "x").slice(0, bytes), 1));
+      for (const [index, device] of devices[email].entries()) {
+        const { transports } = keys[index]!;
+        await s.credentials.save(
+          makeStoredCredential({ id: device.id, publicKey: device.publicKey, userHandle: handleOf(email), signCount: 1, transports }),
+        );
       }
     }
-  });
+    return { ...s, devices };
+  }
 
-  it("offers the same passkeys again for the same email, from any process with the key", async () => {
-    const [one, two] = [setup(), setup()];
-
-    for (const email of PEOPLE.slice(1)) {
-      const first = (await loginOptions(one, email)).publicKey.allowCredentials;
-      expect((await loginOptions(one, ` ${email.toUpperCase()}`)).publicKey.allowCredentials).toEqual(first);
-      expect((await loginOptions(two, email)).publicKey.allowCredentials).toEqual(first);
+  /** The whole answer as text, with only the two random values taken out. */
+  async function answerTo(s: Setup, body: unknown): Promise<string> {
+    const answer = await s.handlers.loginOptions({ ctx: GUEST, body });
+    const { state, publicKey } = answer.body as { state: string; publicKey: { challenge: string } };
+    for (const random of [state, publicKey.challenge]) {
+      expect(random).toMatch(/^[A-Za-z0-9_-]{43}$/);
     }
-    const [grace_, nobody] = await Promise.all(PEOPLE.slice(1).map((email) => loginOptions(one, email)));
-    expect(grace_!.publicKey.allowCredentials).not.toEqual(nobody!.publicKey.allowCredentials);
+    return JSON.stringify(answer).replace(state, "<state>").replace(publicKey.challenge, "<challenge>");
+  }
+
+  it("answers every email with the same bytes, in every process", async () => {
+    const [one, two] = [await crowd(), await crowd()];
+    const expected =
+      '{"status":200,"body":{"state":"<state>","publicKey":{"rpId":"example.com","challenge":"<challenge>",' +
+      '"allowCredentials":[],"timeout":60000,"userVerification":"preferred"}}}';
+
+    for (const email of EMAILS) {
+      expect(await answerTo(one, { email }), email).toBe(expected);
+      expect(await answerTo(two, { email }), email).toBe(expected);
+    }
+    expect(await answerTo(one, {})).toBe(expected);
   });
 
-  it("refuses another person's valid passkey the same way for every email", async () => {
-    const s = setup();
+  it("does not look at anybody's passkeys to answer", async () => {
+    const s = await crowd();
+    const lookups = [vi.spyOn(s.credentials, "findByUserHandle"), vi.spyOn(s.credentials, "findById")];
+
+    for (const email of EMAILS) await loginOptions(s, email);
+
+    for (const lookup of lookups) expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("refuses another person's valid passkey the same way for every email (listing: %s)", async (listing) => {
+    const s = await crowd({ listCredentialsForUsername: listing });
     const mallory = new SoftwareAuthenticator("mallory-device-credential", 1);
     await s.credentials.save(
       makeStoredCredential({ id: mallory.id, publicKey: mallory.publicKey, userHandle: "bWFsbG9yeQ", signCount: 1 }),
     );
 
-    for (const email of PEOPLE) {
+    for (const email of EMAILS) {
       const { state, publicKey } = await loginOptions(s, email);
       expect(await login(s, state, mallory.assert(publicKey.challenge)), email).toEqual(REFUSED);
     }
     expect(s.onAuthenticated).not.toHaveBeenCalled();
   });
 
-  it("does the same lookups for every email", async () => {
-    const s = setup();
-    const lookups = vi.spyOn(s.credentials, "findByUserHandle");
+  it("signs the owner in with any of the account's passkeys, and still needs no email", async () => {
+    const s = await crowd();
 
-    for (const email of PEOPLE) {
-      lookups.mockClear();
-      await loginOptions(s, email);
-      expect(lookups, email).toHaveBeenCalledTimes(1);
+    for (const [owner, devices] of Object.entries(s.devices)) {
+      for (const device of devices) {
+        for (const email of [owner, undefined]) {
+          const { state, publicKey } = await loginOptions(s, email);
+          const answer = await login(s, state, device.assert(publicKey.challenge, { userHandle: handleOf(owner) }));
+          expect(answer, owner).toMatchObject({ status: 200, body: { user: { userHandle: handleOf(owner) } } });
+        }
+      }
     }
   });
 
-  it("still signs the account's owner in, and still needs no email", async () => {
-    const s = setup();
+  it("lists the account's passkeys only when the host asks for that", async () => {
+    const s = await crowd({ listCredentialsForUsername: true });
 
-    for (const email of ["ada@example.com", undefined]) {
-      const { state, publicKey } = await loginOptions(s, email);
-      expect(publicKey.allowCredentials.map((entry) => entry.id)).toEqual(email ? [s.device.id] : []);
-      const answer = await login(s, state, s.device.assert(publicKey.challenge, { userHandle: ADA_HANDLE }));
-      expect(answer).toMatchObject({ status: 200, body: { user: { userHandle: ADA_HANDLE } } });
+    for (const email of EMAILS) {
+      const { publicKey } = await loginOptions(s, email);
+      expect(publicKey.allowCredentials, email).toEqual(
+        (ACCOUNTS[email] ?? []).map(({ transports }, index) => ({ id: s.devices[email]![index]!.id, transports, type: "public-key" })),
+      );
     }
+    // A key that needs the list does not report whose it is.
+    const [device] = s.devices["one-key@example.com"]!;
+    const { state, publicKey } = await loginOptions(s, "one-key@example.com");
+    expect(await login(s, state, device!.assert(publicKey.challenge))).toMatchObject({ status: 200 });
   });
 
-  it("answers an unknown email when the credential store refuses the made-up handle", async () => {
-    const s = setup();
-    vi.spyOn(s.credentials, "findByUserHandle").mockRejectedValue(new Error("invalid input syntax for type uuid"));
+  it("still lists them for a user handle the host itself vouches for", async () => {
+    const s = await crowd();
+    const { publicKey } = await s.server.startAuthentication({ userHandle: handleOf("many@example.com") });
 
-    expect((await loginOptions(s, "nobody@example.com")).publicKey.allowCredentials.length).toBeGreaterThan(0);
-    // For a real account a failing store stays the app's 500.
-    await expect(s.handlers.loginOptions({ ctx: GUEST, body: { email: "ada@example.com" } })).rejects.toThrow("uuid");
-  });
-
-  it("warns once when no decoyKey is set, and refuses a short one", async () => {
-    const warn = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
-    const s = setup({ decoyKey: undefined });
-
-    await loginOptions(s);
-    expect(warn).not.toHaveBeenCalled();
-    await loginOptions(s, "nobody@example.com");
-    await loginOptions(s, "nobody@example.com");
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(String(warn.mock.calls[0]![0])).toContain("decoyKey");
-
-    expect(() => setup({ decoyKey: "short" })).toThrow(TypeError);
+    expect(publicKey.allowCredentials).toHaveLength(4);
   });
 });
 

@@ -307,28 +307,29 @@ login error is readable by a stranger.
 The discoverable flow, the default, takes no username, so there is nothing to
 enumerate. Prefer it. When you do ask for an email:
 
-- **Every email gets the same kind of answer.** An unknown email, and an account
-  without passkeys, get made-up entries in `allowCredentials` that stay the same
-  for that email.
+- **Every email gets the same answer.** `allowCredentials` is empty and the browser
+  offers the passkeys it has. Apart from the random `state` and `challenge`, the
+  body is identical for an unknown email and for an account with no, one or many
+  passkeys. No passkey is looked up to make it.
 - **Only that account can finish.** A sign-in started for one email never signs
   in as somebody else, whether or not the email has an account.
-- **Set `decoyKey`** on `PasskeyServer`: at least 32 bytes of secret random text,
-  the same in every process, kept across deploys.
-
-  ```ts
-  new PasskeyServer({ ...options, decoyKey: process.env.PASSKEYS_DECOY_KEY });
-  ```
-
-  Without it each process makes its own key, so the made-up entries change on a
-  restart and real ones do not. A warning is emitted when that happens.
-- **Ignore case and surrounding spaces in `resolveUserByEmail`**, as the made-up
-  entries do.
 - Calling the server yourself? Pass the email as `username`, known or not:
-  `startAuthentication({ username: email, userHandle: user?.handle })`.
+  `startAuthentication({ username: email, userHandle: user?.handle })`. A
+  `userHandle` without a `username` lists that account's passkeys, so keep that
+  for an account the caller is already signed in to.
 
-**What is not closed.** The package does the same work for every email, but the
-time your own `resolveUserByEmail` takes is yours, and a database can answer a
-hit and a miss at slightly different speeds. Rate-limit the endpoint.
+**Older security keys.** A key that cannot store passkeys only answers when the
+server lists its credential. If your users have such keys, turn the list on:
+
+```ts
+new PasskeyServer({ ...options, listCredentialsForUsername: true });
+```
+
+**With this on, anybody can type an email and see whether it has passkeys**, how
+many, and of what kind. Leave it off unless you need it.
+
+**Timing is not covered.** The time your own `resolveUserByEmail` takes can differ
+between an email you know and one you do not. Rate-limit the endpoint.
 
 ### Running inside an iframe
 

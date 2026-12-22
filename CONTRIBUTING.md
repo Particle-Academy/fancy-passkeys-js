@@ -78,9 +78,11 @@ stored counter of 0, and `finishAuthentication` applies the rule itself once
 - **Sign-in failures after the credential lookup are redacted**
   (`PasskeyError` with `redact: true`). A new check either runs before the lookup,
   on the response alone, or is redacted.
-- **Sign-in by email answers every email alike**: the same shape, the same
-  lookups, the same refusal for another account's passkey. `src/decoys.ts` makes
-  the entries, with the platform's HMAC.
+- **Sign-in by email answers every email with the same bytes** apart from `state`
+  and `challenge`, looks up no passkeys to do it, and refuses another account's
+  passkey the same way. Do not fill the list with anything made up: real entries
+  differ in count, length and transports, so it never blends in.
+  `listCredentialsForUsername` gives all of this up, on purpose.
 - **`src/response.ts` checks shapes, never meaning.** A malformed body is a 400.
 
 `hardening.test.ts` holds all of these against the real library, with a software

@@ -44,9 +44,7 @@ export interface PasskeyHooks<Ctx = unknown> {
    *
    * Return `null` for an unknown address, never throw. `loginOptions` answers
    * every address alike, and only that account's own passkey can finish the
-   * sign-in. Ignore case and surrounding spaces when you look the address up, and
-   * set the server's `decoyKey`. Omit the hook entirely if the app only uses the
-   * discoverable flow.
+   * sign-in. Omit the hook entirely if the app only uses the discoverable flow.
    */
   resolveUserByEmail?(email: string, ctx: Ctx): Promise<PasskeyUser | null>;
 

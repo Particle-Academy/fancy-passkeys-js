@@ -13,18 +13,27 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
-Update if you use this package. Most apps only need to set `decoyKey`, and only
-when they sign in by email.
+Update if you use this package. If you sign people in by email, read the first
+entry: some older security keys need a setting.
 
-- **BREAKING: sign-in by email no longer reveals whether an email has an account
-  or passkeys.** `login/options` now offers passkeys of the same shape for every
-  email, and a sign-in started for one email can only be finished by that
-  account. **What to do:** set `decoyKey` on `PasskeyServer` to at least 32
-  secret random bytes, the same in every process; without it the package works
-  but warns. If your UI read an empty `allowCredentials` as "no account", or let
-  people sign in to another account after typing an unknown email, use the flow
-  without an email for that. If you call `startAuthentication` yourself, pass the
-  typed email as `username`. Nothing changes when no email is sent.
+- **BREAKING: `login/options` no longer lists passkeys for a typed email.** Every
+  email now gets the same answer, with an empty `allowCredentials`, and the
+  browser offers the passkeys it has. A sign-in started for one email can only be
+  finished by that account; for an email without an account it cannot be finished.
+  - **Who is affected:** people whose passkey the browser cannot find without a
+    list. Registration asks for a findable passkey (`residentKey: "preferred"`),
+    so phones, computers and current security keys normally make one. A security
+    key that cannot store passkeys does not, nor does any passkey made with
+    `residentKey: "discouraged"` or brought over from a system that did not ask.
+    We do not store which kind a passkey is. Its owner can tell: it is fine if
+    they can sign in without typing an email.
+  - **What to do:** nothing if all your users' passkeys can be found. Otherwise set
+    `listCredentialsForUsername: true` on `PasskeyServer`, which keeps the list.
+    That setting tells anybody who types an email whether it has passkeys.
+  - If your UI read an empty `allowCredentials` as "no account", or let people
+    sign in to another account after typing an email, use the flow without an
+    email for that. If you call `startAuthentication` yourself for a typed email,
+    pass it as `username`. Nothing changes when no email is sent.
 - **BREAKING: a sign-in failure answers `verification_failed` (401) whenever the
   credential was found.** This now includes `rp_id_mismatch` and
   `user_verification_required`. **What to do:** nothing, unless a client reads
@@ -50,7 +59,8 @@ when they sign in by email.
 ### Added
 
 - `RelyingParty({ topOrigins })`: the sites that may embed your sign-in page.
-- `PasskeyServer({ decoyKey })` and `startAuthentication({ username })`.
+- `PasskeyServer({ listCredentialsForUsername })`, off by default, and
+  `startAuthentication({ username })`.
 - **Optional binding of a ceremony to the browser session**: a `session` hook for
   `createPasskeyHandlers`, or `session` on the four server methods. Off by
   default. A `ChallengeStore` with its own columns must keep the record's new

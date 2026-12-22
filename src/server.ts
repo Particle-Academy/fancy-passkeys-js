@@ -12,7 +12,6 @@ import type {
   WebAuthnCredential,
 } from "@simplewebauthn/server";
 
-import { Decoys } from "./decoys.js";
 import { assertBase64Url, copyBytes, fromBase64Url, toBase64Url } from "./encoding.js";
 import { PasskeyError, mapVerificationError } from "./errors.js";
 import {
@@ -109,12 +108,14 @@ export interface PasskeyServerOptions {
    */
   loginCertificates?: LoginCertificateOptions | false;
   /**
-   * At least 32 bytes of secret random text, the same in every process. Needed
-   * for sign-in by email: it keeps the answer for an email without passkeys
-   * stable, so it looks like any other. Without it a new key is made per process
-   * and a warning is emitted the first time an email is used.
+   * List the account's passkeys when a sign-in starts with a `username`.
+   * Default `false`.
+   *
+   * THIS TELLS ANYBODY WHO TYPES AN EMAIL WHETHER IT HAS PASSKEYS, and how many.
+   * Turn it on only if your users have passkeys that a browser cannot find
+   * without the list, which older security keys make.
    */
-  decoyKey?: string | Uint8Array;
+  listCredentialsForUsername?: boolean;
 }
 
 /** What every ceremony call may add: opt-in binding to the browser session. */
@@ -175,14 +176,17 @@ export interface FinishRegistrationResult {
 /** `startAuthentication` input. Omit everything for the discoverable flow. */
 export interface StartAuthenticationOptions extends SessionBinding {
   /**
-   * The user handle for a username-first flow, or absent for the discoverable
-   * (usernameless) flow, which is the one this package optimises for.
+   * Whose passkey must answer, or absent for the discoverable (usernameless)
+   * flow, which is the one this package optimises for. Without `username` that
+   * account's passkeys are listed, so do that only for an account you already
+   * know the caller has, such as the one signed in now.
    */
   userHandle?: string | null;
   /**
    * The email or username an anonymous caller typed. Give it whether or not you
    * know the name, with `userHandle` only when you do: every name then gets the
-   * same kind of answer, and nobody but that account can finish the sign-in.
+   * same answer, and nobody but that account can finish the sign-in. Only whether
+   * it was given matters; the text itself is not used or stored.
    */
   username?: string | null;
 }
@@ -323,7 +327,7 @@ export class PasskeyServer {
   readonly #randomBytes: (size: number) => Uint8Array;
   readonly #verifier: Verifier;
   readonly #certificates: LoginCertificateOptions | null;
-  readonly #decoys: Decoys;
+  readonly #listForUsername: boolean;
 
   constructor(options: PasskeyServerOptions) {
     this.#relyingParty = options.relyingParty;
@@ -334,7 +338,7 @@ export class PasskeyServer {
     this.#randomBytes = options.randomBytes ?? defaultRandomBytes;
     this.#verifier = options.verifier ?? defaultVerifier;
     this.#certificates = options.loginCertificates ? options.loginCertificates : null;
-    this.#decoys = new Decoys(options.decoyKey);
+    this.#listForUsername = options.listCredentialsForUsername === true;
   }
 
   /** The resolved policy this server runs under. */
@@ -507,11 +511,10 @@ export class PasskeyServer {
    * empty, the browser shows an account picker, and the assertion comes back
    * carrying the user handle.
    *
-   * With a `username` the answer must not say whether that account exists. An
-   * unknown name, and an account without passkeys, get made-up entries that stay
-   * the same for that name, and the ceremony is bound to a handle nobody has, so
-   * it fails as it would for somebody else's account. The same lookup and the
-   * same hashing are done for every name.
+   * With a `username` the answer must not say whether that account exists, so it
+   * lists nothing, whoever it is (unless `listCredentialsForUsername` is on). The
+   * ceremony is still bound to that account. For an unknown name it is bound to a
+   * handle nobody has, so it fails as it would for somebody else's account.
    */
   async startAuthentication(
     options: StartAuthenticationOptions = {},
@@ -521,16 +524,8 @@ export class PasskeyServer {
       assertBase64Url(userHandle, "userHandle");
     }
 
-    const decoys = options.username ? await this.#decoys.for(options.username) : null;
-    let known: StoredCredential[] = [];
-    if (userHandle !== null) {
-      known = await this.#credentials.findByUserHandle(userHandle);
-    } else if (decoys) {
-      // Only for the time it takes: nobody has this handle, and a store that
-      // refuses its format must not turn an unknown name into a 500.
-      await this.#credentials.findByUserHandle(decoys.handle).catch(() => []);
-    }
-    const allowed = known.length > 0 || !decoys ? known : decoys.descriptors;
+    const listed = userHandle !== null && (!options.username || this.#listForUsername);
+    const allowed = listed ? await this.#credentials.findByUserHandle(userHandle) : [];
 
     const publicKey = await this.#verifier.generateAuthenticationOptions({
       rpID: this.#relyingParty.id,
@@ -547,7 +542,7 @@ export class PasskeyServer {
     await this.#challenges.put(state, {
       challenge: publicKey.challenge,
       type: "authentication",
-      userHandle: userHandle ?? decoys?.handle ?? null,
+      userHandle: userHandle ?? (options.username ? toBase64Url(this.#randomBytes(32)) : null),
       expiresAt: this.#expiry(),
       ...(await this.#binding(options)),
     });

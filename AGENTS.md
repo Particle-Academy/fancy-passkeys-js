@@ -78,11 +78,11 @@ As a server-side package it is found with `search-backend-packages` (stack
   `user_handle_mismatch`, `counter_regressed` all send `verification_failed`).
   During sign-in so does every failure found after the credential lookup. Branch
   on `wireCode` for what the client sees; log `code`.
-- **`resolveUserByEmail` returns `null` for an unknown email; never throw.** Look
-  the email up without regard to case or surrounding spaces.
-- **Using `resolveUserByEmail`? Set `decoyKey`** on `PasskeyServer` (32+ secret
-  random bytes, the same in every process). A non-empty `allowCredentials` does
-  not mean the account exists.
+- **`resolveUserByEmail` returns `null` for an unknown email; never throw.**
+- **`allowCredentials` is empty for every typed email**, so it says nothing about
+  the account. Older security keys that cannot store passkeys then cannot sign in
+  by email. `listCredentialsForUsername: true` on `PasskeyServer` brings the list
+  back, and shows anybody which emails have passkeys.
 - **Your page runs in a cross-origin iframe?** List the embedding sites in
   `RelyingParty({ topOrigins })`, or every ceremony is `origin_not_allowed`.
 - **Optional session binding:** the `session` hook. Your `ChallengeStore` must

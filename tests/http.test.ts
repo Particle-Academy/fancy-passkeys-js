@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { createPasskeyHandlers } from "../src/http.js";
 import type { PasskeyHandlers, PasskeyHooks } from "../src/http.js";
-import { PasskeyServer } from "../src/server.js";
+import { PasskeyServer, type PasskeyServerOptions } from "../src/server.js";
 import { InMemoryChallengeStore, InMemoryCredentialStore } from "../src/stores.js";
 import type { PasskeyUser } from "../src/types.js";
 
@@ -26,6 +26,7 @@ const NOW = Date.parse("2026-01-01T00:00:00.000Z");
 function setup(
   hookOverrides: Partial<PasskeyHooks<Ctx>> = {},
   currentUser: PasskeyUser | null = ada(),
+  options: Partial<PasskeyServerOptions> = {},
 ): {
   handlers: PasskeyHandlers<Ctx>;
   server: PasskeyServer;
@@ -40,7 +41,7 @@ function setup(
     verifier,
     now: () => NOW,
     randomBytes: sequentialBytes(),
-    decoyKey: "test-only-decoy-key-0123456789-abcdef",
+    ...options,
   });
 
   const onAuthenticated = vi.fn(async () => ({ id: 1, email: "ada@example.com" }));
@@ -120,9 +121,9 @@ describe("register", () => {
 });
 
 describe("loginOptions", () => {
-  it("answers 200 with a passkey to try for an unknown email", async () => {
-    // NOT a 404, and not an empty list either: both would tell a stranger which
-    // addresses have an account. `hardening.test.ts` compares the three cases.
+  it("answers 200 with an empty allowCredentials for an unknown email", async () => {
+    // NOT a 404, which would tell a stranger which addresses have an account.
+    // `hardening.test.ts` compares the whole answer for every kind of account.
     const resolveUserByEmail = vi.fn(async () => null);
     const { handlers } = setup({ resolveUserByEmail });
 
@@ -131,7 +132,7 @@ describe("loginOptions", () => {
     expect(result.status).toBe(200);
     expect(result.body).toMatchObject({
       state: expect.any(String),
-      publicKey: { allowCredentials: [{ type: "public-key" }], rpId: "example.com" },
+      publicKey: { allowCredentials: [], rpId: "example.com" },
     });
     expect(resolveUserByEmail).toHaveBeenCalledWith("nobody@example.com", CTX);
   });
@@ -144,8 +145,8 @@ describe("loginOptions", () => {
     expect(result.body).toMatchObject({ publicKey: { allowCredentials: [] } });
   });
 
-  it("fills allowCredentials for a known user", async () => {
-    const { handlers } = setup({ resolveUserByEmail: async () => ada() });
+  it("fills allowCredentials for a known user when the host asked for that", async () => {
+    const { handlers } = setup({ resolveUserByEmail: async () => ada() }, ada(), { listCredentialsForUsername: true });
 
     const options = await handlers.registerOptions({ ctx: CTX });
     await handlers.register({
