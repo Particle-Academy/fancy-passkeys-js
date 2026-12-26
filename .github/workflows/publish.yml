@@ -247,11 +247,11 @@ jobs:
       - name: Install
         run: npm install --no-audit --no-fund --legacy-peer-deps
 
-      - name: Test
-        run: npm test
-
       - name: Build
         run: npm run build
+
+      - name: Test
+        run: npm test
 
       - name: Publish
         run: npx -y npm@11.18.0 publish --provenance --access public
