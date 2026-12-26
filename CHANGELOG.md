@@ -11,6 +11,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- CI builds before testing so the external-peer assertion inspects the real
+  bundle on fresh checkouts. No consumer action is needed.
+
 ## [0.4.0] - 2026-12-22
 
 ### Security
