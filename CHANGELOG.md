@@ -14,6 +14,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## 0.1.1 — 2027-01-01
 
 ### Security
+- Registrations with different response and verified credential IDs are refused
+  before saving. **Consumer action:** none beyond upgrading.
 - Cross-origin iframe ceremonies are now refused, matching main with the older
   relying-party settings. **Consumer action:** run enrollment and sign-in in a
   top-level page; this line has no embedding-origin allowlist.

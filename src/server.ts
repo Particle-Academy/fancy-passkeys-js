@@ -323,6 +323,10 @@ export class PasskeyServer {
     }
 
     const info = verification.registrationInfo;
+    // The ID checked for an existing owner must be the ID that was attested.
+    if (info.credential.id !== input.response.id) {
+      throw PasskeyError.verificationFailed();
+    }
     const credential: StoredCredential = {
       id: info.credential.id,
       publicKey: toBase64Url(info.credential.publicKey),
