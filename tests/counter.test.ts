@@ -160,14 +160,11 @@ describe("counterPolicy: log-only", () => {
 
 describe("the real library's counter check", () => {
   /**
-   * `counterPolicy: 'reject'` deliberately lets `@simplewebauthn/server` do the
-   * counter check and maps the `Error` it throws. That mapping is a string
-   * match, so this test drives the **real** library — not the fake — far enough
-   * to throw it, using a hand-assembled assertion. If v13 ever rewords the
-   * message, `mapVerificationError` would quietly downgrade a clone detection
-   * to a generic failure and stop flagging; this fails instead.
+   * The assertion reaches the real library with a regressed count but cannot
+   * verify. That must not change clone state: the count is considered only
+   * after verification succeeds, as the verified fake cases above demonstrate.
    */
-  it("still throws the message the clone flag depends on", async () => {
+  it("leaves clone state unchanged when a regressed assertion has not verified", async () => {
     const credentials = new InMemoryCredentialStore([
       makeStoredCredential({ id: "cred-1", signCount: 7 }),
     ]);
@@ -194,16 +191,12 @@ describe("the real library's counter check", () => {
       .catch((err: unknown) => err)) as PasskeyError;
 
     expect(error).toBeInstanceOf(PasskeyError);
-    expect(error.code).toBe("counter_regressed");
-    // The exact upstream wording, straight off the real library. This is the
-    // string `mapVerificationError` matches on, and it is preserved on `cause`
-    // (never on `message`, which reaches the client).
-    expect((error.cause as Error).message).toBe(
-      "Response counter value 3 was lower than expected 7",
-    );
+    expect(error.code).toBe("verification_failed");
+    expect(error.cause).toBeInstanceOf(Error);
+    expect((error.cause as Error).message).not.toContain("Response counter value");
     expect(error.message).not.toContain("counter value");
 
-    await expect(credentials.findById("cred-1")).resolves.toMatchObject({ clonedAt: NOW_ISO });
+    await expect(credentials.findById("cred-1")).resolves.toMatchObject({ clonedAt: null, signCount: 7, lastUsedAt: null });
   });
 });
 

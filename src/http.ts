@@ -169,7 +169,7 @@ export function createPasskeyHandlers<Ctx = unknown>(
         const response = requiredCeremonyResponse<RegistrationResponseJSON>(body);
         const name = optionalString(body, "name");
 
-        const { summary } = await server.finishRegistration({ state, response, name });
+        const { summary } = await server.finishRegistration({ state, response, name, userHandle: user.handle });
         return { status: 201, body: { credential: summary } };
       });
     },

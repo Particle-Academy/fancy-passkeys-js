@@ -105,3 +105,20 @@ npm run build  # tsup
 - Sibling first-party deps use `>=X <2.0`, never a caret on a `0.x`.
   `devDependencies` keep their carets.
 - `CHANGELOG.md` is updated in the SAME commit as the change.
+
+## Current account when finishing registration
+
+The `./http` registration handler passes `currentUser(ctx).handle` automatically.
+Apps using the core directly must pass the account signed in at finish time:
+
+```ts
+await server.finishRegistration({ state, response, userHandle: currentUser.handle });
+```
+
+Account binding applies only when `userHandle` is present. Omitting it keeps the
+0.1 unbound core call; the server cannot infer the host's authenticated user.
+The field is optional and no session column is added. Cross-origin iframe
+ceremonies are refused on this line; use a top-level page. Username-first login
+options still list credentials to preserve existing non-discoverable keys, so
+typed-account privacy differs from main. Counter policy still applies after a
+verified assertion; failed verification never marks a credential as cloned.

@@ -83,6 +83,8 @@ export interface StartRegistrationResult {
 
 /** `finishRegistration` input. */
 export interface FinishRegistrationInput {
+  /** The account signed in NOW. Omit only to preserve the legacy unbound core call. */
+  userHandle?: string;
   /** The `state` from {@link StartRegistrationResult}. */
   state: string;
   /** Whatever the browser returned, unmodified. */
@@ -286,6 +288,11 @@ export class PasskeyServer {
       throw PasskeyError.invalidResponse();
     }
 
+    if (input.userHandle !== undefined && input.userHandle !== record.userHandle) {
+      throw PasskeyError.userHandleMismatch();
+    }
+    refuseCrossOriginFrame(input.response);
+
     // Across ALL users, not just this one. A credential id already registered
     // to another account is an attack or a bug; silently re-pointing it at the
     // current session is account takeover.
@@ -395,6 +402,8 @@ export class PasskeyServer {
   ): Promise<FinishAuthenticationResult> {
     const record = await this.#pullChallenge(input.state, "authentication");
 
+    refuseCrossOriginFrame(input.response);
+
     const credential = await this.#credentials.findById(input.response.id);
     if (!credential) {
       // Deliberately indistinguishable from a bad signature: same code family,
@@ -417,7 +426,7 @@ export class PasskeyServer {
     }
 
     const nowIso = this.#nowIso();
-    const enforceCounterInLibrary = this.#policy.counterPolicy === "reject";
+    // Counter state is acted on only after the signature has verified.
 
     /*
      * Counter policy, and why it is split in two.
@@ -427,11 +436,9 @@ export class PasskeyServer {
      * continue anyway" and no way to re-run the verification once it has
      * thrown. So:
      *
-     * - `reject` (default) — let the library throw, map it, flag the clone, and
-     *   rethrow. The library stays the authority.
-     * - `log-only` / `ignore` — hand the library a counter of `0`, which makes
-     *   its check `(next > 0 || 0 > 0) && next <= 0` — unsatisfiable — and then
-     *   apply the identical rule ourselves against the real stored value.
+     * Hand the library a counter of zero for every policy, so a counter error
+     * cannot stop it before the signature is checked. Only after verified=true
+     * do we compare the real stored count and apply reject/log-only/ignore.
      *
      * The zeroing is confined to the argument; nothing persisted is touched.
      */
@@ -446,19 +453,12 @@ export class PasskeyServer {
         credential: {
           id: credential.id,
           publicKey: fromBase64Url(credential.publicKey),
-          counter: enforceCounterInLibrary ? credential.signCount : 0,
+          counter: 0,
           transports: credential.transports as AuthenticatorTransportFuture[],
         },
       });
     } catch (err) {
-      const mapped = mapVerificationError(err);
-      if (mapped.code === "counter_regressed") {
-        // Flag BEFORE rethrowing. The counter is a one-shot detector: fail the
-        // login without recording it and the real device's next attempt
-        // succeeds, leaving no trace that anything was ever wrong.
-        await this.#credentials.flagCloned(credential.id, nowIso);
-      }
-      throw mapped;
+      throw mapVerificationError(err);
     }
 
     if (!verification.verified) {
@@ -468,13 +468,10 @@ export class PasskeyServer {
     const { newCounter } = verification.authenticationInfo;
 
     let clonedAt = credential.clonedAt;
-    if (!enforceCounterInLibrary && counterRegressed(credential.signCount, newCounter)) {
-      if (this.#policy.counterPolicy === "log-only") {
-        clonedAt = nowIso;
-        await this.#credentials.flagCloned(credential.id, clonedAt);
-      }
-      // `ignore` records nothing. That is what "this disables clone detection"
-      // means, and why the option says so in those words.
+    if (this.#policy.counterPolicy !== "ignore" && counterRegressed(credential.signCount, newCounter)) {
+      clonedAt = nowIso;
+      await this.#credentials.flagCloned(credential.id, clonedAt);
+      if (this.#policy.counterPolicy === "reject") throw PasskeyError.counterRegressed();
     }
 
     // ALWAYS, including when `newCounter` is 0. Skipping the zero case is the
@@ -554,4 +551,21 @@ export class PasskeyServer {
   #nowIso(): string {
     return new Date(this.#now()).toISOString();
   }
+}
+
+/** The older relying-party API has no embedding-origin allowlist. */
+function refuseCrossOriginFrame(response: RegistrationResponseJSON | AuthenticationResponseJSON): void {
+  let data: unknown;
+  try {
+    const encoded = response.response.clientDataJSON;
+    assertBase64Url(encoded, "clientDataJSON");
+    data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(fromBase64Url(encoded)));
+  } catch {
+    throw PasskeyError.invalidResponse();
+  }
+  if (typeof data !== "object" || data === null || Array.isArray(data)) throw PasskeyError.invalidResponse();
+  const fields = data as Record<string, unknown>;
+  if (fields.crossOrigin !== undefined && typeof fields.crossOrigin !== "boolean") throw PasskeyError.invalidResponse();
+  if (fields.topOrigin !== undefined && fields.topOrigin !== null && typeof fields.topOrigin !== "string") throw PasskeyError.invalidResponse();
+  if (fields.crossOrigin === true || fields.topOrigin != null) throw PasskeyError.originNotAllowed();
 }

@@ -91,7 +91,9 @@ export function registrationResponse(
     type: "public-key",
     clientExtensionResults: {},
     response: {
-      clientDataJSON: "",
+      clientDataJSON: toBase64Url(new TextEncoder().encode(JSON.stringify({
+        type: "webauthn.create", challenge: "ZXhhbXBsZQ", origin: ORIGIN, crossOrigin: false,
+      }))),
       attestationObject: "",
       transports: transports as RegistrationResponseJSON["response"]["transports"],
     },
@@ -109,7 +111,9 @@ export function authenticationResponse(
     type: "public-key",
     clientExtensionResults: {},
     response: {
-      clientDataJSON: "",
+      clientDataJSON: toBase64Url(new TextEncoder().encode(JSON.stringify({
+        type: "webauthn.get", challenge: "ZXhhbXBsZQ", origin: ORIGIN, crossOrigin: false,
+      }))),
       authenticatorData: "",
       signature: "",
       ...(userHandle === undefined ? {} : { userHandle }),
